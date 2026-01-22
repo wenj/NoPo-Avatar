@@ -22,6 +22,8 @@ from .dataset import DatasetCfgCommon
 from .shims.augmentation_shim import apply_augmentation_shim
 from .shims.crop_shim import apply_crop_shim
 from .shims.color_jitter_shim import apply_color_jitter_shim
+from .shims.inconsistent_image_shim import apply_inconsistent_image_shim
+from .shims.harmonization_shim import apply_harmonization_shim
 from .types import Stage
 from .view_sampler import ViewSampler
 from ..misc.cam_utils import camera_normalization
@@ -55,6 +57,11 @@ class DatasetTHumanCfg(DatasetCfgCommon):
     load_lbs_weights: bool = False
     sample_rate: float = 1.0
     noise_scale: float = 0.0
+    load_inconsistent_images: bool = False
+    inconsistent_images_path: Path | None = None
+    inconsistent_frame_name_format: str = "frame_{:06d}"
+    use_harmonization: bool = False
+    harmonization_default_reference_indices: list[int] | None = None
 
 
 @dataclass
@@ -228,6 +235,23 @@ class DatasetTHuman(IterableDataset):
                     example["masks"][index.item()] for index in target_indices
                 ]
                 target_masks = self.convert_masks(target_masks)
+                
+                # Load inconsistent images from torch file if available
+                # Rename 'ic_images' to 'images_inconsistent' if present (for compatibility)
+                if self.cfg.load_inconsistent_images and "ic_images" in example:
+                    example["images_inconsistent"] = example.pop("ic_images")
+                
+                context_images_inconsistent = None
+                target_images_inconsistent = None
+                if self.cfg.load_inconsistent_images and "images_inconsistent" in example:
+                    context_images_inconsistent = [
+                        example["images_inconsistent"][index.item()] for index in context_indices
+                    ]
+                    context_images_inconsistent = self.convert_images(context_images_inconsistent)
+                    target_images_inconsistent = [
+                        example["images_inconsistent"][index.item()] for index in target_indices
+                    ]
+                    target_images_inconsistent = self.convert_images(target_images_inconsistent)
 
                 # Skip the example if the images don't have the right shape.
                 context_image_invalid = context_images.shape[1:] != (3, *self.cfg.original_image_shape)
@@ -311,6 +335,14 @@ class DatasetTHuman(IterableDataset):
                     "bgcolor": bgcolor,
                     "tpose_joints": tpose_joints[0],
                 }
+                
+                # Add inconsistent images if loaded from torch file
+                if context_images_inconsistent is not None:
+                    example["context"]["image_original"] = context_images.clone()
+                    example["context"]["image_inconsistent"] = context_images_inconsistent
+                if target_images_inconsistent is not None:
+                    example["target"]["image_original"] = target_images.clone()
+                    example["target"]["image_inconsistent"] = target_images_inconsistent
 
                 if self.cfg.load_template_uv:
                     example["context"].update({
@@ -349,6 +381,25 @@ class DatasetTHuman(IterableDataset):
                     # example["context"].update({
                     #     "lbs_weights": lbs_weights[context_indices]
                     # })
+                
+                # Load inconsistent images from disk as fallback (only if not already loaded from torch file)
+                if self.cfg.load_inconsistent_images and context_images_inconsistent is None:
+                    # Fallback to disk loading if inconsistent images not embedded in torch file
+                    if self.cfg.inconsistent_images_path is not None:
+                        example = apply_inconsistent_image_shim(
+                            example,
+                            inconsistent_base_path=self.cfg.inconsistent_images_path,
+                            stage=self.data_stage,
+                            frame_name_format=self.cfg.inconsistent_frame_name_format,
+                        )
+                
+                # Apply harmonization: mix original and inconsistent images based on reference_mask
+                if self.cfg.use_harmonization:
+                    example = apply_harmonization_shim(
+                        example,
+                        default_reference_indices=self.cfg.harmonization_default_reference_indices,
+                    )
+                
                 if self.stage == "train" and self.cfg.augment:
                     example = apply_augmentation_shim(example)
                     if self.cfg.augment_color_jitter:
